@@ -2619,7 +2619,10 @@ const TE = {
   lastSel: null,          // 快取上一次有效反白，避免㩒掣失焦清走 selection
   selectedId: null,
   nextAnnoId: 1,
-  nextRedactId: 1
+  nextRedactId: 1,
+  previewSeq: 0,          // 防競態序號（實時真刪除預覽用）
+  previewFallbackIds: new Set(),
+  previewCanvasDirty: false
 };
 
 async function teEnsureDeleteEngine(){
@@ -2782,8 +2785,11 @@ async function renderTePage(){
   // 渲染透明可反白文字層
   await renderTeTextLayer(page, viewport);
 
-  // 渲染已標記刪除區域
-  renderTeRedactions();
+  TE.previewCanvasDirty = false;
+  TE.previewFallbackIds = new Set();
+
+  // 渲染已標記刪除區域（若開啟「預覽擦除後效果」，會即時運算真實底層刪字畫面）
+  await teRefreshCleanPreview();
 
   // 渲染文字方塊
   const layer = $("teAnnoLayer");
@@ -2818,8 +2824,11 @@ async function renderTeTextLayer(page, viewport){
     span.textContent = it.str;
     span.dataset.idx = idx;
     // 記錄 PDF 用戶空間嘅實際文字方向角同字高（精確核對斜字浮水印，避免誤刪背後音符／正文）
-    span.dataset.pdfAngle = String(Math.atan2(it.transform[1], it.transform[0]));
-    span.dataset.pdfFontH = String(Math.hypot(it.transform[2], it.transform[3]) || Math.hypot(it.transform[0], it.transform[1]) || 10);
+    const pdfAng = Math.atan2(it.transform[1], it.transform[0]);
+    const pdfFH = Math.hypot(it.transform[2], it.transform[3]) || Math.hypot(it.transform[0], it.transform[1]) || 10;
+    span.dataset.pdfAngle = String(pdfAng);
+    span.dataset.pdfFontH = String(pdfFH);
+    if (Math.abs(pdfAng) > 0.08 || pdfFH >= 28) span.style.zIndex = "3";
     span.style.fontSize = fontHeight + "px";
     span.style.fontFamily = FONT_FAM;
     // 用文字實際向上向量偏移約 0.85 字高至字頂（旋轉文字同樣準確）
@@ -2994,19 +3003,110 @@ function teCommitHighlightDelete(){
   TE.lastSel = null;
   $("teFloatDel").hidden = true;
   try { window.getSelection().removeAllRanges(); } catch(e){}
-  renderTeRedactions();
+  teRefreshCleanPreview();
   updateTeModeUI();
   const snip = cap.text.length > 24 ? cap.text.slice(0, 24) + "…" : cap.text;
   setStatus($("teStatus"), `✅ 已標記刪除：「${snip}」（按「⬇️ 輸出 PDF」即會真正套用）`, "ok");
+}
+
+/* 真實所見即所得（WYSIWYG）預覽：
+   開啟「👁️ 預覽擦除後效果」時，會喺記憶體度對當前頁真正行一次底層刪字再重繪，
+   所以疊喺音符上面嘅斜字浮水印會真正消失而唔會用白塊遮死音符；
+   只有真正跌落後備（例如掃描件、框選擦除或純遮蓋模式）先會畫抽底色色塊。 */
+async function teRefreshCleanPreview(){
+  const seq = ++TE.previewSeq;
+  const clean = $("tePreviewClean").checked;
+  const strategy = $("teDelStrategy").value;
+  const list = TE.redactionsByPage[TE.curPage] || [];
+
+  // 關閉預覽、或者本頁冇任何刪除標記：若之前畫過預覽版 canvas，立即還原原版畫面
+  if (!clean || !list.length || !TE.buffer || !TE.pdfjsDoc){
+    TE.previewFallbackIds = new Set();
+    if (TE.previewCanvasDirty && TE.pdfjsDoc && TE.curViewport){
+      try {
+        const page = await TE.pdfjsDoc.getPage(TE.curPage + 1);
+        if (seq !== TE.previewSeq) return;
+        const cv = $("teCanvas");
+        await page.render({ canvasContext: cv.getContext("2d"), viewport: TE.curViewport }).promise;
+        TE.previewCanvasDirty = false;
+      } catch (e){ console.warn("[TE] 還原預覽畫面失敗", e); }
+    }
+    renderTeRedactions();
+    return;
+  }
+
+  // 純遮蓋模式：唔改底層，全部用自動抽底色覆蓋預覽
+  if (strategy === "cover-only"){
+    TE.previewFallbackIds = new Set(list.map(r => r.id));
+    if (TE.previewCanvasDirty && TE.pdfjsDoc && TE.curViewport){
+      try {
+        const page = await TE.pdfjsDoc.getPage(TE.curPage + 1);
+        if (seq !== TE.previewSeq) return;
+        await page.render({ canvasContext: $("teCanvas").getContext("2d"), viewport: TE.curViewport }).promise;
+        TE.previewCanvasDirty = false;
+      } catch (e){}
+    }
+    renderTeRedactions();
+    return;
+  }
+
+  // 真刪除模式：只針對當前頁執行一次底層刪字並實時重繪 canvas
+  try {
+    const engineOk = await teEnsureDeleteEngine();
+    if (seq !== TE.previewSeq) return;
+    if (!engineOk){
+      TE.previewFallbackIds = new Set(list.map(r => r.id));
+      renderTeRedactions();
+      return;
+    }
+    const targetsByPage = TE.pages.map((_, idx) =>
+      idx === TE.curPage
+        ? list.map(rd => ({ id: rd.id, kind: rd.kind, text: rd.text, rects: rd.pdfRects }))
+        : []
+    );
+    const delRes = await window.S2T.deleteText(TE.buffer.slice(0), {
+      targetsByPage,
+      pageIndices: [TE.curPage]
+    });
+    if (seq !== TE.previewSeq) return;
+
+    TE.previewFallbackIds = new Set(delRes.stats.fallbackIds || []);
+    const tmpDoc = await pdfjsLib.getDocument({ data: delRes.bytes.slice(0), ...PDFJS_SAFE }).promise;
+    try {
+      if (seq !== TE.previewSeq) return;
+      const p = await tmpDoc.getPage(TE.curPage + 1);
+      const vp = p.getViewport({ scale: TE.scale });
+      const cv = $("teCanvas");
+      await p.render({ canvasContext: cv.getContext("2d"), viewport: vp }).promise;
+      TE.previewCanvasDirty = true;
+    } finally {
+      try { tmpDoc.destroy(); } catch (e){}
+    }
+  } catch (e){
+    console.warn("[TE] 即時底層預覽失敗，改用覆蓋預覽", e);
+    if (seq !== TE.previewSeq) return;
+    TE.previewFallbackIds = new Set(list.map(r => r.id));
+  }
+  if (seq !== TE.previewSeq) return;
+  renderTeRedactions();
 }
 
 function renderTeRedactions(){
   const layer = $("teRedactLayer");
   layer.innerHTML = "";
   const clean = $("tePreviewClean").checked;
+  const strategy = $("teDelStrategy").value;
   const list = TE.redactionsByPage[TE.curPage] || [];
 
   for (const rd of list){
+    // 喺「預覽擦除後效果」之下：
+    //   • 已真刪除嘅項目 → canvas 本身已經乾淨刪走咗字，完全唔需要畫白塊（咁先唔會遮住背後嘅音符或底圖）
+    //   • 跌落後備／框選擦除／純遮蓋模式 → 先至畫抽底色色塊模擬遮蓋效果
+    const paintCover = clean && (
+      strategy === "cover-only" ||
+      rd.kind === "box" ||
+      TE.previewFallbackIds.has(rd.id)
+    );
     rd.viewRects.forEach((vr, idx) => {
       const box = document.createElement("div");
       box.className = "te-redact-box" + (clean ? " clean" : "");
@@ -3014,8 +3114,12 @@ function renderTeRedactions(){
       box.style.top  = (vr.y * TE.scale) + "px";
       box.style.width  = Math.max(2, vr.w * TE.scale) + "px";
       box.style.height = Math.max(2, vr.h * TE.scale) + "px";
-      if (clean && vr.bg){
-        box.style.background = `rgb(${vr.bg.r},${vr.bg.g},${vr.bg.b})`;
+      if (clean){
+        if (paintCover && vr.bg){
+          box.style.background = `rgb(${vr.bg.r},${vr.bg.g},${vr.bg.b})`;
+        } else {
+          box.style.background = "transparent";
+        }
       }
       // 第一個框右上角放「✕」復原掣
       if (idx === 0){
@@ -3029,7 +3133,7 @@ function renderTeRedactions(){
           const arr = TE.redactionsByPage[TE.curPage];
           const pos = arr.findIndex(x => x.id === rd.id);
           if (pos >= 0) arr.splice(pos, 1);
-          renderTeRedactions();
+          teRefreshCleanPreview();
           updateTeModeUI();
           setStatus($("teStatus"), "↩️ 已復原該筆刪除。", "ok");
         });
@@ -3064,7 +3168,7 @@ $("teUndoDel").addEventListener("click", () => {
   const arr = TE.redactionsByPage[TE.curPage];
   if (!arr || !arr.length) return;
   arr.pop();
-  renderTeRedactions();
+  teRefreshCleanPreview();
   updateTeModeUI();
   setStatus($("teStatus"), "↩️ 已復原上一筆刪除。", "ok");
 });
@@ -3073,11 +3177,14 @@ $("teClearPageDel").addEventListener("click", () => {
   if (!arr || !arr.length) return;
   if (!confirm(`確定要清空第 ${TE.curPage + 1} 頁全部 ${arr.length} 筆刪除標記？`)) return;
   TE.redactionsByPage[TE.curPage] = [];
-  renderTeRedactions();
+  teRefreshCleanPreview();
   updateTeModeUI();
   setStatus($("teStatus"), "已清空本頁刪字標記。", "ok");
 });
-$("tePreviewClean").addEventListener("change", renderTeRedactions);
+$("tePreviewClean").addEventListener("change", () => teRefreshCleanPreview());
+$("teDelStrategy").addEventListener("change", () => {
+  if ($("tePreviewClean").checked) teRefreshCleanPreview();
+});
 
 /* 快捷鍵：Delete/Backspace 刪除反白字；Ctrl/Cmd+Z 復原刪字 */
 document.addEventListener("keydown", e => {
@@ -3091,7 +3198,7 @@ document.addEventListener("keydown", e => {
     if (arr && arr.length){
       e.preventDefault();
       arr.pop();
-      renderTeRedactions();
+      teRefreshCleanPreview();
       updateTeModeUI();
       setStatus($("teStatus"), "↩️ 已復原上一筆刪除。", "ok");
     }
@@ -3145,7 +3252,7 @@ function teFinishBoxDrag(){
     viewRects: [{ x: x1 / TE.scale, y: y1 / TE.scale, w: (x2 - x1) / TE.scale, h: (y2 - y1) / TE.scale, bg }],
     pdfRects: [pr]
   });
-  renderTeRedactions();
+  teRefreshCleanPreview();
   updateTeModeUI();
   setStatus($("teStatus"), "✅ 已新增框選擦除區域（按「⬇️ 輸出 PDF」套用）", "ok");
 }
