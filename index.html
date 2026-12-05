@@ -1816,9 +1816,65 @@ async function pdfLibHealthCheck(arrayBuffer){
   return { ok: true };
 }
 
-/* 記住邊個 buffer 係我哋解過鎖嘅，純粹為咗喺檔案清單度標返個記號。 */
+/* 記住邊個 buffer 係我哋解過鎖嘅（區分「無損解密」同「轉圖解鎖」）。 */
 const UNLOCKED_BUFFERS = new WeakSet();
+const UNLOCKED_MODE = new WeakMap(); // buf -> "lossless" | "raster"
 const pdfWasUnlocked = buf => { try { return UNLOCKED_BUFFERS.has(buf); } catch(e){ return false; } };
+const pdfUnlockMode = buf => { try { return UNLOCKED_MODE.get(buf) || ""; } catch(e){ return ""; } };
+const pdfUnlockTagHtml = buf => {
+  if (!pdfWasUnlocked(buf)) return "";
+  return pdfUnlockMode(buf) === "lossless"
+    ? `<span class="lock-tag" style="background:var(--accent-soft);color:var(--accent);border-color:#C6E0D6">🔓 已無損解密</span>`
+    : `<span class="lock-tag">🔓 已轉圖解鎖</span>`;
+};
+
+async function ensureDecryptEngine(){
+  if (window.S2T && typeof window.S2T.decryptPdf === "function") return true;
+  try {
+    await loadScript("lib/s2t-core.js");
+    return !!(window.S2T && typeof window.S2T.decryptPdf === "function");
+  } catch (e){
+    console.warn("[Decrypt] 載入 lib/s2t-core.js 失敗，將退回轉圖解鎖", e);
+    return false;
+  }
+}
+
+/* 嘗試純前端無損解密（保留高清矢量字型、音符與文字層）。
+   冇開啟密碼嘅權限受限 PDF 會自動靜默解密；有開啟密碼會問用戶輸入。 */
+async function tryLosslessDecrypt(arrayBuffer, fileName, statusEl){
+  const hasEngine = await ensureDecryptEngine();
+  if (!hasEngine) return { ok: false, reason: "未搵到新版 lib/s2t-core.js 解密引擎" };
+  const onProg = msg => { if (statusEl) setStatus(statusEl, "⏳ " + msg, "busy"); };
+
+  onProg(`偵測到「${fileName}」有加密限制，嘗試無損解密…`);
+  let res = await window.S2T.decryptPdf(arrayBuffer, { password: "", onProgress: onProg });
+
+  // 若需要開啟密碼，最多問用戶 3 次
+  let tries = 0;
+  while (!res.ok && res.needPassword && tries < 3){
+    tries++;
+    const pw = prompt(
+      tries === 1
+        ? `「${fileName}」設有開啟密碼，請輸入密碼以無損解密：`
+        : `密碼唔啱，請重新輸入「${fileName}」嘅開啟密碼：`
+    );
+    if (pw == null) return { ok: false, cancelled: true };
+    res = await window.S2T.decryptPdf(arrayBuffer, { password: pw, onProgress: onProg });
+  }
+
+  if (!res.ok || !res.bytes){
+    return { ok: false, reason: res.error || "此加密方式暫未支援無損解密" };
+  }
+  const outBuf = res.bytes.buffer;
+  onProg("驗證解密後嘅 PDF 結構…");
+  const after = await pdfLibHealthCheck(outBuf);
+  if (!after.ok){
+    return { ok: false, reason: "無損解密後結構檢驗未通過：" + after.why };
+  }
+  UNLOCKED_BUFFERS.add(outBuf);
+  UNLOCKED_MODE.set(outBuf, "lossless");
+  return { ok: true, buffer: outBuf, algorithm: res.algorithm || "" };
+}
 
 /* 用 pdf.js 逐頁畫返出嚟，砌一個冇加密嘅新 PDF。
    password 可以係 null（大部分「restricted」PDF 唔使開啟密碼）。 */
@@ -1858,39 +1914,57 @@ async function unlockPdfByRaster(arrayBuffer, opts){
   return (await out.save()).buffer;
 }
 
-/* 載入之前叫一次：有加密就問准，然後解鎖。
-   返回一個一定用得嘅 ArrayBuffer。 */
+/* 載入之前叫一次（全站所有 PDF 分頁共用）：
+   ① 先檢驗係咪正常無加密 PDF；
+   ② 若有加密保護，優先自動進行「無損解密」（保留高清矢量、字型與可反白文字層）；
+   ③ 只有遇到極少數無法無損解密嘅特殊加密／損壞檔，先至詢問並退回「轉圖救檔」。 */
 async function prepPdfBuffer(arrayBuffer, fileName, statusEl, extraNote){
-  // 快篩：成個 buffer 都搵唔到 /Encrypt 就一定唔係加密檔
-  // （trailer／xref stream 個 dict 一定係明文，加密檔冇可能匿埋）。
-  // 但仲要行體檢，因為爛檔案一樣會令 pdf-lib 爆同一個錯。
   if (statusEl) setStatus(statusEl, "⏳ 檢查緊個 PDF…", "busy");
   const health = await pdfLibHealthCheck(arrayBuffer);
   if (health.ok) return arrayBuffer;
 
   const encrypted = pdfIsProtected(arrayBuffer);
+  let losslessFailWhy = "";
+
+  // 優先嘗試無損解密（適用於 RC4 / AES-128 / AES-256 標準加密）
+  if (encrypted){
+    try {
+      const dec = await tryLosslessDecrypt(arrayBuffer, fileName, statusEl);
+      if (dec.cancelled) throw new Error(`已取消解鎖「${fileName}」。`);
+      if (dec.ok){
+        if (statusEl) setStatus(statusEl, `🔓 已自動無損解密「${fileName}」${dec.algorithm ? "（" + dec.algorithm + "）" : ""}，保留高清矢量與文字層！`, "ok");
+        return dec.buffer;
+      }
+      losslessFailWhy = dec.reason || "";
+    } catch (e){
+      if (/已取消/.test(e.message || "")) throw e;
+      console.warn("[Decrypt] 無損解密失敗，退回轉圖方案", e);
+      losslessFailWhy = e.message || String(e);
+    }
+  }
+
   const ok = confirm(
     `「${fileName}」` + (encrypted
-      ? `有加密保護（受保護／受限制 PDF）。`
+      ? `有加密保護，而且無法自動無損解密。`
       : `個結構負責編輯嘅程式庫處理唔到。`) + `\n\n` +
-    `原因：${health.why}\n\n` +
+    `原因：${losslessFailWhy || health.why}\n\n` +
     `夾硬做會匯出空白頁，或者直接出錯。\n\n` +
-    `要唔要而家救返佢？做法係將每一頁畫成圖片，砌返一個乾淨嘅 PDF。\n\n` +
+    `要唔要改用後備方案救返佢？做法係將每一頁畫成圖片，砌返一個乾淨嘅 PDF。\n\n` +
     `• 版面、圖片完全一樣\n` +
     `• 但文字會變成圖片，揀唔到、搵唔到\n` +
     `• 想攞返文字，解鎖之後入「🔍 掃描件認字」行一次就得\n` +
     (extraNote ? `\n⚠️ ${extraNote}\n` : "") +
-    `\n撳「確定」解鎖，撳「取消」就唔處理呢個檔案。`
+    `\n撳「確定」轉圖解鎖，撳「取消」就唔處理呢個檔案。`
   );
   if (!ok) throw new Error(`「${fileName}」${encrypted ? "有加密保護" : "結構處理唔到"}，已經略過。`);
   const out = await unlockPdfByRaster(arrayBuffer, {
     dpi: 150,
     onProg: msg => { if (statusEl) setStatus(statusEl, "⏳ " + msg, "busy"); }
   });
-  // 解完鎖再驗一次，冇理由過唔到，過唔到就即刻講，唔好留返匯出先爆。
   const after = await pdfLibHealthCheck(out);
   if (!after.ok) throw new Error(`解鎖之後仍然處理唔到：${after.why}`);
   UNLOCKED_BUFFERS.add(out);
+  UNLOCKED_MODE.set(out, "raster");
   return out;
 }
 
@@ -1985,10 +2059,11 @@ async function addWorkspaceFiles(files){
 
       // 確認 pdf-lib 讀得到（restricted PDF 用 ignoreEncryption 照讀）
       const libDoc = await loadPdfLib(buffer);
+      const unlockMode = pdfUnlockMode(buffer);
       const encrypted = pdfWasUnlocked(buffer) || libDoc.isEncrypted;
 
       const srcId = WS.nextSrcId++;
-      WS.sources.set(srcId, { name: file.name, buffer, encrypted });
+      WS.sources.set(srcId, { name: file.name, buffer, encrypted, unlockMode });
 
       const total = pdfjsDoc.numPages;
       for (let i = 1; i <= total; i++){
@@ -2011,7 +2086,7 @@ async function addWorkspaceFiles(files){
       pdfjsDoc.destroy();
       renderFileList();
       renderGrid();
-      setStatus(st, `✅ 已加入「${file.name}」（${total} 頁）${encrypted ? "，已自動解鎖（文字已變成圖片）" : ""}`, "ok");
+      setStatus(st, `✅ 已加入「${file.name}」（${total} 頁）${unlockMode === "lossless" ? "，已自動無損解密（保留高清矢量與文字）" : (encrypted ? "，已轉圖解鎖（文字已變成圖片）" : "")}`, "ok");
     } catch (err){
       console.error(err);
       setStatus(st, `❌ 讀取「${file.name}」失敗：${err.message || err}`, "err");
@@ -2027,7 +2102,7 @@ function renderFileList(){
     if (!n) continue;
     const li = document.createElement("li");
     li.innerHTML = `<span class="name">📄 ${escapeHtml(src.name)}</span>` +
-      (src.encrypted ? `<span class="lock-tag">🔓 受保護檔案</span>` : "") +
+      (src.unlockMode === "lossless" ? `<span class="lock-tag" style="background:var(--accent-soft);color:var(--accent);border-color:#C6E0D6">🔓 已無損解密</span>` : (src.encrypted ? `<span class="lock-tag">🔓 已轉圖解鎖</span>` : "")) +
       `<span class="pages">工作區內 ${n} 頁</span>`;
     ul.appendChild(li);
   }
@@ -2273,7 +2348,7 @@ wireDropzone($("spDrop"), $("spFileInput"), async files => {
     SP.pageCount = doc.getPageCount();
     $("spFileList").innerHTML =
       `<li><span class="name">📄 ${escapeHtml(file.name)}</span>` +
-      (pdfWasUnlocked(SP.buffer) ? `<span class="lock-tag">🔓 已解鎖</span>` : "") +
+      pdfUnlockTagHtml(SP.buffer) +
       `<span class="pages">共 ${SP.pageCount} 頁</span></li>`;
     setStatus(st, `✅ 已載入，共 ${SP.pageCount} 頁。`, "ok");
   } catch (err){
@@ -2359,7 +2434,7 @@ function wireMagicFile(dropId, inputId, listId, key){
       MG[key] = { name: file.name, buffer, pageCount: doc.getPageCount(), encrypted: doc.isEncrypted };
       $(listId).innerHTML =
         `<li><span class="name">📄 ${escapeHtml(file.name)}</span>` +
-        (pdfWasUnlocked(buffer) ? `<span class="lock-tag">🔓 已解鎖</span>` : "") +
+        pdfUnlockTagHtml(buffer) +
         `<span class="pages">共 ${doc.getPageCount()} 頁</span></li>`;
       setStatus($("mgStatus"), "");
     } catch (err){
@@ -2666,7 +2741,7 @@ wireDropzone($("teDrop"), $("teFileInput"), async files => {
     }
     $("teFileList").innerHTML =
       `<li><span class="name">📄 ${escapeHtml(file.name)}</span>` +
-      (pdfWasUnlocked(TE.buffer) ? `<span class="lock-tag">🔓 已解鎖</span>` : "") +
+      pdfUnlockTagHtml(TE.buffer) +
       `<span class="pages">共 ${n} 頁</span></li>`;
     $("teToolbar").hidden = false;
     $("teDelBar").hidden = false;
@@ -2677,7 +2752,7 @@ wireDropzone($("teDrop"), $("teFileInput"), async files => {
     TE.lastSel = null;
     teSetMode("select");
     await renderTePage();
-    setStatus(st, `✅ 已載入，共 ${n} 頁。可以直接反白文字再刪除，或者加新文字方塊。`, "ok");
+    setStatus(st, `✅ 已載入，共 ${n} 頁${pdfUnlockMode(TE.buffer) === "lossless" ? "（已自動無損解密，保留高清矢量與文字層）" : ""}。可以直接反白文字再刪除，或者加新文字方塊。`, "ok");
   } catch (err){
     console.error(err);
     setStatus(st, "❌ 讀取失敗：" + (err.message || err), "err");
@@ -2742,6 +2817,9 @@ async function renderTeTextLayer(page, viewport){
     const span = document.createElement("span");
     span.textContent = it.str;
     span.dataset.idx = idx;
+    // 記錄 PDF 用戶空間嘅實際文字方向角同字高（精確核對斜字浮水印，避免誤刪背後音符／正文）
+    span.dataset.pdfAngle = String(Math.atan2(it.transform[1], it.transform[0]));
+    span.dataset.pdfFontH = String(Math.hypot(it.transform[2], it.transform[3]) || Math.hypot(it.transform[0], it.transform[1]) || 10);
     span.style.fontSize = fontHeight + "px";
     span.style.fontFamily = FONT_FAM;
     // 用文字實際向上向量偏移約 0.85 字高至字頂（旋轉文字同樣準確）
@@ -2782,14 +2860,19 @@ function teCanvasRectToPdf(vx1, vy1, vx2, vy2){
   };
 }
 
-/* 合併同一行貼近／重疊嘅細矩形，令刪除標記整齊 */
+/* 合併同一行貼近／重疊嘅水平細矩形；斜字保留逐字緊貼小框，避免形成過大對角矩形 */
 function teMergeLineRects(rects){
   if (rects.length <= 1) return rects;
-  const sorted = rects.slice().sort((a, b) => (Math.abs(a.y1 - b.y1) > 4 ? a.y1 - b.y1 : a.x1 - b.x1));
+  const horiz = [], rotated = [];
+  for (const r of rects){
+    if (Math.abs(r.angle || 0) > 0.08) rotated.push({ ...r });
+    else horiz.push(r);
+  }
+  horiz.sort((a, b) => (Math.abs(a.y1 - b.y1) > 4 ? a.y1 - b.y1 : a.x1 - b.x1));
   const out = [];
-  for (const r of sorted){
+  for (const r of horiz){
     const prev = out[out.length - 1];
-    if (prev){
+    if (prev && Math.abs((prev.angle || 0) - (r.angle || 0)) < 0.08){
       const minH = Math.min(prev.y2 - prev.y1, r.y2 - r.y1);
       const ovY = Math.min(prev.y2, r.y2) - Math.max(prev.y1, r.y1);
       if (ovY >= minH * 0.5 && r.x1 <= prev.x2 + 4){
@@ -2797,12 +2880,13 @@ function teMergeLineRects(rects){
         prev.y1 = Math.min(prev.y1, r.y1);
         prev.x2 = Math.max(prev.x2, r.x2);
         prev.y2 = Math.max(prev.y2, r.y2);
+        prev.fontH = Math.max(prev.fontH || 0, r.fontH || 0);
         continue;
       }
     }
     out.push({ ...r });
   }
-  return out;
+  return out.concat(rotated);
 }
 
 /* 擷取目前喺 #teTextLayer 入面反白咗嘅文字與精確位置 */
@@ -2818,6 +2902,17 @@ function teCaptureSelection(){
   const rawRects = [];
   let textParts = [];
 
+  const pushClientRects = (sr, angle, fontH) => {
+    for (const dr of sr.getClientRects()){
+      const vx1 = Math.max(0, dr.left - cRect.left);
+      const vy1 = Math.max(0, dr.top - cRect.top);
+      const vx2 = Math.min(cRect.width, dr.right - cRect.left);
+      const vy2 = Math.min(cRect.height, dr.bottom - cRect.top);
+      if (vx2 - vx1 < 1 || vy2 - vy1 < 1) continue;
+      rawRects.push({ x1: vx1, y1: vy1, x2: vx2, y2: vy2, angle, fontH });
+    }
+  };
+
   for (const sp of spans){
     if (!range.intersectsNode(sp)) continue;
     const tn = sp.firstChild;
@@ -2829,16 +2924,22 @@ function teCaptureSelection(){
     const subStr = tn.textContent.slice(s, e);
     if (!subStr) continue;
     textParts.push(subStr);
-    const sr = document.createRange();
-    sr.setStart(tn, s);
-    sr.setEnd(tn, e);
-    for (const dr of sr.getClientRects()){
-      const vx1 = Math.max(0, dr.left - cRect.left);
-      const vy1 = Math.max(0, dr.top - cRect.top);
-      const vx2 = Math.min(cRect.width, dr.right - cRect.left);
-      const vy2 = Math.min(cRect.height, dr.bottom - cRect.top);
-      if (vx2 - vx1 < 1 || vy2 - vy1 < 1) continue;
-      rawRects.push({ x1: vx1, y1: vy1, x2: vx2, y2: vy2 });
+    const pdfAngle = parseFloat(sp.dataset.pdfAngle);
+    const pdfFontH = parseFloat(sp.dataset.pdfFontH) || 0;
+    const isRot = Number.isFinite(pdfAngle) && Math.abs(pdfAngle) > 0.08;
+    if (isRot){
+      // 斜字（例如 45° 浮水印）逐字取緊貼矩形，避免整段斜字拉出大框誤蓋音符
+      for (let k = s; k < e; k++){
+        const sr = document.createRange();
+        sr.setStart(tn, k);
+        sr.setEnd(tn, k + 1);
+        pushClientRects(sr, pdfAngle, pdfFontH);
+      }
+    } else {
+      const sr = document.createRange();
+      sr.setStart(tn, s);
+      sr.setEnd(tn, e);
+      pushClientRects(sr, Number.isFinite(pdfAngle) ? pdfAngle : 0, pdfFontH);
     }
   }
 
@@ -2855,6 +2956,8 @@ function teCaptureSelection(){
     });
     const pr = teCanvasRectToPdf(r.x1, r.y1, r.x2, r.y2);
     pr.bg = bg;
+    if (Number.isFinite(r.angle)) pr.angle = r.angle;
+    if (r.fontH > 0) pr.fontH = r.fontH;
     pdfRects.push(pr);
   }
   // 浮動按鈕顯示位置（擺喺第一段反白正上方）
@@ -3988,7 +4091,7 @@ wireDropzoneAny($("p2iDrop"), $("p2iFile"), async files => {
   try {
     P2I.buffer = await prepPdfBuffer(await f.arrayBuffer(), f.name, st); P2I.file = f;
     const doc = await loadPdfLib(P2I.buffer);
-    $("p2iList").innerHTML = `<li><span class="name">📄 ${escapeHtml(f.name)}</span><span class="pages">共 ${doc.getPageCount()} 頁</span></li>`;
+    $("p2iList").innerHTML = `<li><span class="name">📄 ${escapeHtml(f.name)}</span>` + pdfUnlockTagHtml(P2I.buffer) + `<span class="pages">共 ${doc.getPageCount()} 頁</span></li>`;
     setStatus(st, "✅ 已載入。", "ok");
   } catch (err){ console.error(err); setStatus(st, "❌ 讀取失敗：" + (err.message || err), "err"); }
 });
@@ -4019,7 +4122,7 @@ wireDropzoneAny($("p2dDrop"), $("p2dFile"), async files => {
   try {
     P2D.buffer = await prepPdfBuffer(await f.arrayBuffer(), f.name, st); P2D.file = f;
     const doc = await loadPdfLib(P2D.buffer);
-    $("p2dList").innerHTML = `<li><span class="name">📄 ${escapeHtml(f.name)}</span><span class="pages">共 ${doc.getPageCount()} 頁</span></li>`;
+    $("p2dList").innerHTML = `<li><span class="name">📄 ${escapeHtml(f.name)}</span>` + pdfUnlockTagHtml(P2D.buffer) + `<span class="pages">共 ${doc.getPageCount()} 頁</span></li>`;
     setStatus(st, "✅ 已載入。", "ok");
   } catch (err){ setStatus(st, "❌ " + (err.message || err), "err"); }
 });
@@ -4120,7 +4223,7 @@ wireDropzone($("trDrop"), $("trFileInput"), async files => {
     TR.firstBox = { width: mb.width, height: mb.height };
     $("trFileList").innerHTML =
       `<li><span class="name">📄 ${escapeHtml(file.name)}</span>` +
-      (pdfWasUnlocked(TR.buffer) ? `<span class="lock-tag">🔓 已解鎖</span>` : "") +
+      pdfUnlockTagHtml(TR.buffer) +
       `<span class="pages">共 ${TR.pageCount} 頁</span></li>`;
     $("trSettings").hidden = false;
     // 填充預覽頁面 dropdown
