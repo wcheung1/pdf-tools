@@ -194,6 +194,33 @@ input[type=text]{
 .anno:hover{border-color:rgba(30,111,92,.5)}
 .anno.selected{border-color:var(--accent)}
 .anno.cover{background:#fff}
+#teAnnoLayer{z-index:5;pointer-events:none}
+#teStage.mode-anno #teAnnoLayer{pointer-events:auto}
+.te-text-layer{position:absolute;top:0;left:0;overflow:hidden;line-height:1;z-index:2;pointer-events:none;user-select:none}
+#teStage.mode-select .te-text-layer{pointer-events:auto;user-select:text;cursor:text}
+.te-text-layer span{position:absolute;white-space:pre;color:transparent;transform-origin:0% 0%;cursor:text}
+.te-text-layer span::selection{background:rgba(192,57,43,.34);color:transparent}
+.te-redact-layer{position:absolute;top:0;left:0;pointer-events:none;z-index:3}
+.te-redact-box{position:absolute;background:rgba(192,57,43,.20);border:1.5px dashed #C0392B;border-radius:2px;box-sizing:border-box}
+.te-redact-box.clean{border-color:transparent;border-radius:0}
+.te-redact-undo{
+  position:absolute;top:-10px;right:-10px;width:19px;height:19px;border-radius:50%;
+  border:1.5px solid #fff;background:#C0392B;color:#fff;font-size:11px;line-height:1;
+  display:flex;align-items:center;justify-content:center;cursor:pointer;
+  pointer-events:auto;box-shadow:0 1px 4px rgba(0,0,0,.35);padding:0;z-index:8;
+}
+.te-redact-undo:hover{background:#96281B;transform:scale(1.12)}
+.te-redact-box.clean .te-redact-undo{opacity:.22}
+.te-redact-box.clean .te-redact-undo:hover{opacity:1}
+.te-box-layer{position:absolute;top:0;left:0;z-index:4;pointer-events:none;touch-action:none}
+#teStage.mode-box .te-box-layer{pointer-events:auto;cursor:crosshair}
+.te-box-draft{position:absolute;border:2px dashed #C0392B;background:rgba(192,57,43,.16);pointer-events:none}
+.te-float-del{
+  position:absolute;z-index:12;transform:translate(-50%,-100%);margin-top:-8px;
+  padding:6px 13px;border-radius:99px;border:1.5px solid #fff;background:#C0392B;color:#fff;
+  font-weight:700;font-size:.82rem;cursor:pointer;box-shadow:0 3px 12px rgba(0,0,0,.28);white-space:nowrap;
+}
+.te-float-del:hover{background:#A93226}
 /* ---------- Color picker ---------- */
 .color-block{border:1px solid var(--line);border-radius:8px;padding:8px;background:#FCFDFB;margin-top:4px}
 .swatches{display:flex;gap:4px;flex-wrap:wrap}
@@ -468,7 +495,7 @@ footer{max-width:1000px;margin:0 auto;padding:0 16px 30px;color:var(--ink-soft);
 <section id="panel-textedit" class="panel">
   <div class="box">
     <h2>文字編輯器</h2>
-    <p class="desc">喺 PDF 上面加新文字方塊、改內容、字型大細、顏色，仲可以拖嚟拖去定位。要「修改」原本嘅字？勾選<b>白底覆蓋</b>，用白色底遮住舊字再印新字上去就得。注意：PDF 格式本身冇真正嘅「可編輯文字流」，所以呢個係業界通用嘅「覆蓋 + 印新字」做法。有 restricted / protected 嘅 PDF 都照樣處理到。</p>
+    <p class="desc">喺 PDF 上面<b>直接反白（highlight）文字並刪除</b>、框選擦走掃描件文字或圖片，亦可以加新文字方塊、改字型大細同顏色。刪字預設採用<b>底層真正刪除</b>（Ctrl+F 搵唔到、複製唔到，唔會走位）；遇到掃描件、圖片字或特殊字型時，會自動改用<b>抽底色遮蓋</b>或<b>轉圖徹底銷毀</b>。有 restricted / protected 嘅 PDF 都照樣處理到。</p>
     <div class="dropzone" id="teDrop" tabindex="0"><strong>拖放一個 PDF 到呢度</strong><br>或者㩒一下揀檔案</div>
     <input type="file" id="teFileInput" accept="application/pdf">
     <ul class="file-list" id="teFileList"></ul>
@@ -479,10 +506,36 @@ footer{max-width:1000px;margin:0 auto;padding:0 16px 30px;color:var(--ink-soft);
     <button class="btn secondary" id="tePrev" title="上一頁">◀</button>
     <span class="count" id="tePageInfo">第 1 頁</span>
     <button class="btn secondary" id="teNext" title="下一頁">▶</button>
+    <div class="seg" id="teModeSeg" style="margin:0">
+      <button type="button" class="active" data-view="select" title="用滑鼠反白並刪除 PDF 入面嘅文字">✂️ 反白刪字</button>
+      <button type="button" data-view="box" title="拖拉方框擦走掃描件文字或圖片">📦 框選擦除</button>
+      <button type="button" data-view="anno" title="新增或移動文字方塊">✏️ 文字方塊</button>
+    </div>
     <span class="spacer"></span>
-    <button class="btn" id="teAddText">＋ 加文字方塊</button>
-    <button class="btn danger" id="teDelText" title="刪除選取中嘅文字方塊">🗑️ 刪除所選</button>
+    <button class="btn danger" id="teDeleteSel" title="將反白咗嘅文字標記為刪除（快捷鍵 Delete）">🗑️ 刪反白字</button>
+    <button class="btn secondary" id="teUndoDel" title="復原上一筆刪字（Ctrl+Z）" hidden>↩️ 復原刪字</button>
+    <button class="btn secondary" id="teAddText">＋ 加文字方塊</button>
+    <button class="btn danger" id="teDelText" title="刪除選取中嘅文字方塊" hidden>🗑️ 刪文字方塊</button>
     <button class="btn" id="teExport">⬇️ 輸出 PDF</button>
+  </div>
+
+  <div class="box" id="teDelBar" hidden style="padding:12px 16px;margin-bottom:14px">
+    <div id="teModeHint" style="font-size:.86rem;color:var(--ink-soft);margin-bottom:8px"></div>
+    <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:.86rem">
+      <label style="display:inline-flex;align-items:center;gap:6px;font-weight:600">刪字方式
+        <select id="teDelStrategy" style="width:auto;padding:5px 8px;font-size:.84rem">
+          <option value="smart-cover" selected>⚡ 預設真刪除（處理唔到時 → 自動抽底色遮蓋）</option>
+          <option value="smart-raster">🔥 預設真刪除（處理唔到時 → 該頁轉圖徹底銷毀）</option>
+          <option value="force-raster">🛡️ 全部已刪頁轉圖徹底銷毀（最高私隱）</option>
+          <option value="cover-only">🎨 淨係自動抽底色遮蓋（唔改 PDF 底層結構）</option>
+        </select>
+      </label>
+      <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-weight:600">
+        <input type="checkbox" id="tePreviewClean"> 👁️ 預覽擦除後效果
+      </label>
+      <span id="teDelCount" style="color:var(--ink-soft)"></span>
+      <button type="button" class="btn secondary" id="teClearPageDel" style="padding:4px 10px;font-size:.8rem" hidden>清空本頁刪字</button>
+    </div>
   </div>
 
   <div class="box" id="tePropsBox" hidden style="position:sticky;top:54px;z-index:15">
@@ -522,9 +575,13 @@ footer{max-width:1000px;margin:0 auto;padding:0 16px 30px;color:var(--ink-soft);
   </div>
 
   <div id="teCanvasWrap" style="position:relative;display:flex;justify-content:center;background:#DDE3DC;padding:16px;border-radius:var(--radius);min-height:200px">
-    <div id="teStage" style="position:relative">
+    <div id="teStage" class="mode-select" style="position:relative">
       <canvas id="teCanvas" style="display:block;box-shadow:var(--shadow);background:#fff"></canvas>
+      <div class="te-text-layer" id="teTextLayer"></div>
+      <div class="te-redact-layer" id="teRedactLayer"></div>
+      <div class="te-box-layer" id="teBoxLayer"></div>
       <div class="anno-layer" id="teAnnoLayer"></div>
+      <button type="button" id="teFloatDel" class="te-float-del" hidden>🗑️ 刪除此段文字</button>
     </div>
     <div class="empty-hint" id="teEmpty" style="max-width:360px;align-self:center">未載入 PDF。請先喺上面上載一個 PDF 檔案。</div>
   </div>
@@ -2463,22 +2520,131 @@ function ensureCjkSupport(){
 }
 
 /* =====================================================
-   4) 文字編輯器
-   註：pdf-lib 內建字型（Helvetica 等）只支援拉丁字母。
-       中文／日文等非拉丁字元暫時無法直接嵌入，
-       呢個係 pdf-lib 喺瀏覽器環境嘅限制。
+   4) 文字編輯器（支援反白刪字、框選擦除、加文字方塊）
+   - 反白刪字：預設用 lib/s2t-core.js 嘅 deleteText() 改寫
+     PDF content stream 真正刪除底層文字（Ctrl+F 搵唔到）；
+     遇掃描件／隱形 OCR 層／特殊字型自動 fallback 去
+     「抽底色遮蓋」或「該頁高 DPI 轉圖徹底銷毀」。
+   - 框選擦除：拖拉方框直接擦走掃描件文字、印章或圖片。
+   - 文字方塊：保留原有新增／改色／白底覆蓋／中文字型嵌入。
 ===================================================== */
 const TE = {
   buffer: null,           // ArrayBuffer（原始 PDF）
+  fileName: "",           // 原本檔名
   pdfjsDoc: null,         // pdf.js document
   pdfLibDoc: null,        // pdf-lib document
-  pages: [],              // [{ width, height }] PDF 原始尺寸（pt）
+  pages: [],              // [{ width, height }] PDF 視覺尺寸（pt）
   annosByPage: [],        // 每頁嘅註解陣列：[{ id, x, y, text, size, color, cover }]
+  redactionsByPage: [],   // 每頁嘅刪字標記：[{ id, kind:"text"|"box", text, viewRects:[{x,y,w,h,bg}], pdfRects:[{x1,y1,x2,y2,bg}] }]
+  pageHasText: [],        // 每頁有冇可選擇文字
   curPage: 0,             // 0-based 當前頁
+  curViewport: null,      // 當前頁 viewport（scale = TE.scale）
   scale: 1,               // 顯示縮放（canvas 像素 / PDF pt）
+  mode: "select",         // "select" | "box" | "anno"
+  lastSel: null,          // 快取上一次有效反白，避免㩒掣失焦清走 selection
   selectedId: null,
-  nextAnnoId: 1
+  nextAnnoId: 1,
+  nextRedactId: 1
 };
+
+async function teEnsureDeleteEngine(){
+  if (window.S2T && typeof window.S2T.deleteText === "function") return true;
+  try {
+    await loadScript("lib/s2t-core.js");
+    return !!(window.S2T && typeof window.S2T.deleteText === "function");
+  } catch (e){
+    console.warn("[TE] 載入 lib/s2t-core.js 失敗，將退回遮蓋／轉圖模式", e);
+    return false;
+  }
+}
+
+/* 由 canvas 邊緣自動抽取背景主色（適用白紙、米黃紙、灰底表格、深色標題欄） */
+function teSampleBg(canvas, vx, vy, vw, vh){
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const W = canvas.width, H = canvas.height;
+  const x0 = Math.max(0, Math.floor(vx - 3));
+  const y0 = Math.max(0, Math.floor(vy - 3));
+  const x1 = Math.min(W, Math.ceil(vx + vw + 3));
+  const y1 = Math.min(H, Math.ceil(vy + vh + 3));
+  const rw = x1 - x0, rh = y1 - y0;
+  if (rw < 1 || rh < 1) return { r: 255, g: 255, b: 255 };
+  let data;
+  try { data = ctx.getImageData(x0, y0, rw, rh).data; }
+  catch (e){ return { r: 255, g: 255, b: 255 }; }
+
+  // 優先採樣方框外圍 3px 邊框像素（最純粹嘅背景色）
+  const bins = new Map();
+  const addPx = (px, py) => {
+    const idx = (py * rw + px) * 4;
+    const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+    const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+    let ent = bins.get(key);
+    if (!ent){ ent = { n: 0, r: 0, g: 0, b: 0 }; bins.set(key, ent); }
+    ent.n++; ent.r += r; ent.g += g; ent.b += b;
+  };
+  for (let py = 0; py < rh; py++){
+    for (let px = 0; px < rw; px++){
+      if (px < 3 || px >= rw - 3 || py < 3 || py >= rh - 3) addPx(px, py);
+    }
+  }
+  let best = null;
+  for (const ent of bins.values()){
+    if (!best || ent.n > best.n) best = ent;
+  }
+  if (!best || !best.n) return { r: 255, g: 255, b: 255 };
+  return {
+    r: Math.round(best.r / best.n),
+    g: Math.round(best.g / best.n),
+    b: Math.round(best.b / best.n)
+  };
+}
+
+function teSetMode(mode){
+  TE.mode = mode;
+  $("teModeSeg").querySelectorAll("button").forEach(b =>
+    b.classList.toggle("active", b.dataset.view === mode));
+  const stg = $("teStage");
+  stg.classList.remove("mode-select", "mode-box", "mode-anno");
+  stg.classList.add("mode-" + mode);
+  if (mode !== "anno") selectAnno(null);
+  if (mode !== "select"){
+    TE.lastSel = null;
+    $("teFloatDel").hidden = true;
+    try { window.getSelection().removeAllRanges(); } catch(e){}
+  }
+  updateTeModeUI();
+}
+
+function updateTeModeUI(){
+  const hasDoc = !!TE.pdfjsDoc;
+  $("teDeleteSel").hidden = (TE.mode !== "select");
+  $("teDelText").hidden = (TE.mode !== "anno");
+  const curReds = (TE.redactionsByPage[TE.curPage] || []);
+  const allReds = TE.redactionsByPage.reduce((s, a) => s + a.length, 0);
+  $("teUndoDel").hidden = (curReds.length === 0);
+  $("teClearPageDel").hidden = (curReds.length === 0);
+  $("teDelCount").textContent = allReds
+    ? `已標記刪除：本頁 ${curReds.length} 處（全份共 ${allReds} 處）`
+    : "暫未標記任何刪除";
+
+  const hint = $("teModeHint");
+  if (!hasDoc){ hint.innerHTML = ""; return; }
+  if (TE.mode === "select"){
+    if (TE.pageHasText[TE.curPage] === false){
+      hint.innerHTML = `⚠️ 呢一頁偵測唔到可選擇文字（可能係<b>掃描件／純圖片</b>）。<button type="button" class="btn secondary" id="teQuickBoxBtn" style="padding:2px 9px;font-size:.8rem;margin-left:6px">切換去「📦 框選擦除」</button>`;
+      const qb = $("teQuickBoxBtn");
+      if (qb) qb.onclick = () => teSetMode("box");
+    } else {
+      hint.innerHTML = `💡 用滑鼠直接<b>反白（highlight）</b>頁面上嘅文字，再㩒「<b>🗑️ 刪反白字</b>」或者直接按 <code>Delete</code> 鍵。㩒紅色框右上角嘅 <b>✕</b> 可以單獨復原。`;
+    }
+  } else if (TE.mode === "box"){
+    hint.innerHTML = `💡 喺頁面上按住滑鼠<b>拖拉出一個方框</b>，即可擦除該範圍（啱用嚟處理掃描件文字、印章或圖片）。`;
+  } else {
+    hint.innerHTML = `💡 㩒「<b>＋ 加文字方塊</b>」新增文字，拖動文字方塊調位；㩒一下文字方塊可以改內容、字型大細、顏色同白底覆蓋。`;
+  }
+}
+
+wireSeg($("teModeSeg"), v => teSetMode(v));
 
 wireDropzone($("teDrop"), $("teFileInput"), async files => {
   const st = $("teLoadStatus");
@@ -2486,26 +2652,32 @@ wireDropzone($("teDrop"), $("teFileInput"), async files => {
   setStatus(st, `⏳ 讀緊「${file.name}」…`, "busy");
   try {
     TE.buffer = await prepPdfBuffer(await file.arrayBuffer(), file.name, st);
+    TE.fileName = file.name;
     TE.pdfjsDoc = await pdfjsLib.getDocument({ data: TE.buffer.slice(0), ...PDFJS_SAFE }).promise;
     TE.pdfLibDoc = await loadPdfLib(TE.buffer);
     const n = TE.pdfjsDoc.numPages;
-    TE.pages = []; TE.annosByPage = [];
+    TE.pages = []; TE.annosByPage = []; TE.redactionsByPage = []; TE.pageHasText = [];
     for (let i = 0; i < n; i++){
       const vp = (await TE.pdfjsDoc.getPage(i + 1)).getViewport({ scale: 1 });
       TE.pages.push({ width: vp.width, height: vp.height });
       TE.annosByPage.push([]);
+      TE.redactionsByPage.push([]);
+      TE.pageHasText.push(true);
     }
     $("teFileList").innerHTML =
       `<li><span class="name">📄 ${escapeHtml(file.name)}</span>` +
       (pdfWasUnlocked(TE.buffer) ? `<span class="lock-tag">🔓 已解鎖</span>` : "") +
       `<span class="pages">共 ${n} 頁</span></li>`;
     $("teToolbar").hidden = false;
+    $("teDelBar").hidden = false;
     $("teEmpty").style.display = "none";
     $("teStage").style.display = "";
     TE.curPage = 0;
     TE.selectedId = null;
+    TE.lastSel = null;
+    teSetMode("select");
     await renderTePage();
-    setStatus(st, `✅ 已載入，共 ${n} 頁。`, "ok");
+    setStatus(st, `✅ 已載入，共 ${n} 頁。可以直接反白文字再刪除，或者加新文字方塊。`, "ok");
   } catch (err){
     console.error(err);
     setStatus(st, "❌ 讀取失敗：" + (err.message || err), "err");
@@ -2519,19 +2691,363 @@ async function renderTePage(){
   const raw = TE.pages[TE.curPage];
   TE.scale = Math.min(1.5, Math.max(0.4, maxW / raw.width));
   const viewport = page.getViewport({ scale: TE.scale });
+  TE.curViewport = viewport;
   const canvas = $("teCanvas");
   canvas.width = Math.floor(viewport.width);
   canvas.height = Math.floor(viewport.height);
   await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
-  // 設定 anno-layer 同 canvas 對齊
+
+  // 設定所有疊加層同 canvas 對齊
+  ["teTextLayer", "teRedactLayer", "teBoxLayer", "teAnnoLayer"].forEach(id => {
+    const el = $(id);
+    el.style.width = canvas.width + "px";
+    el.style.height = canvas.height + "px";
+  });
+
+  // 渲染透明可反白文字層
+  await renderTeTextLayer(page, viewport);
+
+  // 渲染已標記刪除區域
+  renderTeRedactions();
+
+  // 渲染文字方塊
   const layer = $("teAnnoLayer");
-  layer.style.width = canvas.width + "px";
-  layer.style.height = canvas.height + "px";
   layer.innerHTML = "";
   for (const a of TE.annosByPage[TE.curPage]) layer.appendChild(buildAnnoEl(a));
+
   $("tePageInfo").textContent = `第 ${TE.curPage + 1} / ${TE.pages.length} 頁`;
   $("tePropsBox").hidden = true;
+  $("teFloatDel").hidden = true;
+  TE.lastSel = null;
+  updateTeModeUI();
 }
+
+async function renderTeTextLayer(page, viewport){
+  const tl = $("teTextLayer");
+  tl.innerHTML = "";
+  const tc = await page.getTextContent();
+  let textCount = 0;
+  const mctx = document.createElement("canvas").getContext("2d");
+  const frag = document.createDocumentFragment();
+  const FONT_FAM = "Helvetica,Arial,'Noto Sans HK','PingFang HK','Microsoft JhengHei',sans-serif";
+
+  for (let idx = 0; idx < tc.items.length; idx++){
+    const it = tc.items[idx];
+    if (!it.str) continue;
+    if (it.str.trim()) textCount++;
+    const tx = pdfjsLib.Util.transform(viewport.transform, it.transform);
+    // tx = [a, b, c, d, e, f]：(c, d) 為文字向上向量（於 viewport 座標）
+    const fontHeight = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 10;
+    const angle = Math.atan2(tx[1], tx[0]);
+    const span = document.createElement("span");
+    span.textContent = it.str;
+    span.dataset.idx = idx;
+    span.style.fontSize = fontHeight + "px";
+    span.style.fontFamily = FONT_FAM;
+    // 用文字實際向上向量偏移約 0.85 字高至字頂（旋轉文字同樣準確）
+    span.style.left = (tx[4] + tx[2] * 0.85) + "px";
+    span.style.top  = (tx[5] + tx[3] * 0.85) + "px";
+
+    const targetW = (it.width || 0) * TE.scale;
+    let scaleX = 1;
+    if (targetW > 0.5 && it.str.length > 0){
+      mctx.font = fontHeight + "px " + FONT_FAM;
+      const natW = mctx.measureText(it.str).width;
+      if (natW > 0.5) scaleX = targetW / natW;
+    }
+    const transforms = [];
+    if (Math.abs(angle) > 0.001) transforms.push(`rotate(${angle}rad)`);
+    if (Math.abs(scaleX - 1) > 0.01) transforms.push(`scaleX(${scaleX})`);
+    if (transforms.length) span.style.transform = transforms.join(" ");
+    frag.appendChild(span);
+  }
+  tl.appendChild(frag);
+  TE.pageHasText[TE.curPage] = textCount > 0;
+}
+
+/* 將畫布 CSS 矩形轉換成 PDF 用戶空間矩形（自動兼容旋轉與非零 MediaBox） */
+function teCanvasRectToPdf(vx1, vy1, vx2, vy2){
+  const vp = TE.curViewport;
+  const pts = [
+    vp.convertToPdfPoint(vx1, vy1),
+    vp.convertToPdfPoint(vx2, vy1),
+    vp.convertToPdfPoint(vx2, vy2),
+    vp.convertToPdfPoint(vx1, vy2)
+  ];
+  return {
+    x1: Math.min(pts[0][0], pts[1][0], pts[2][0], pts[3][0]),
+    y1: Math.min(pts[0][1], pts[1][1], pts[2][1], pts[3][1]),
+    x2: Math.max(pts[0][0], pts[1][0], pts[2][0], pts[3][0]),
+    y2: Math.max(pts[0][1], pts[1][1], pts[2][1], pts[3][1])
+  };
+}
+
+/* 合併同一行貼近／重疊嘅細矩形，令刪除標記整齊 */
+function teMergeLineRects(rects){
+  if (rects.length <= 1) return rects;
+  const sorted = rects.slice().sort((a, b) => (Math.abs(a.y1 - b.y1) > 4 ? a.y1 - b.y1 : a.x1 - b.x1));
+  const out = [];
+  for (const r of sorted){
+    const prev = out[out.length - 1];
+    if (prev){
+      const minH = Math.min(prev.y2 - prev.y1, r.y2 - r.y1);
+      const ovY = Math.min(prev.y2, r.y2) - Math.max(prev.y1, r.y1);
+      if (ovY >= minH * 0.5 && r.x1 <= prev.x2 + 4){
+        prev.x1 = Math.min(prev.x1, r.x1);
+        prev.y1 = Math.min(prev.y1, r.y1);
+        prev.x2 = Math.max(prev.x2, r.x2);
+        prev.y2 = Math.max(prev.y2, r.y2);
+        continue;
+      }
+    }
+    out.push({ ...r });
+  }
+  return out;
+}
+
+/* 擷取目前喺 #teTextLayer 入面反白咗嘅文字與精確位置 */
+function teCaptureSelection(){
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  const tl = $("teTextLayer");
+  if (!tl.contains(range.commonAncestorContainer) && !range.intersectsNode(tl)) return null;
+
+  const cRect = $("teCanvas").getBoundingClientRect();
+  const spans = [...tl.querySelectorAll("span")];
+  const rawRects = [];
+  let textParts = [];
+
+  for (const sp of spans){
+    if (!range.intersectsNode(sp)) continue;
+    const tn = sp.firstChild;
+    if (!tn || tn.nodeType !== 3) continue;
+    const len = tn.textContent.length;
+    const s = (range.startContainer === tn) ? range.startOffset : 0;
+    const e = (range.endContainer === tn) ? range.endOffset : len;
+    if (e <= s) continue;
+    const subStr = tn.textContent.slice(s, e);
+    if (!subStr) continue;
+    textParts.push(subStr);
+    const sr = document.createRange();
+    sr.setStart(tn, s);
+    sr.setEnd(tn, e);
+    for (const dr of sr.getClientRects()){
+      const vx1 = Math.max(0, dr.left - cRect.left);
+      const vy1 = Math.max(0, dr.top - cRect.top);
+      const vx2 = Math.min(cRect.width, dr.right - cRect.left);
+      const vy2 = Math.min(cRect.height, dr.bottom - cRect.top);
+      if (vx2 - vx1 < 1 || vy2 - vy1 < 1) continue;
+      rawRects.push({ x1: vx1, y1: vy1, x2: vx2, y2: vy2 });
+    }
+  }
+
+  const text = textParts.join("").trim();
+  if (!rawRects.length || !text) return null;
+  const merged = teMergeLineRects(rawRects);
+  const canvas = $("teCanvas");
+  const viewRects = [], pdfRects = [];
+  for (const r of merged){
+    const bg = teSampleBg(canvas, r.x1, r.y1, r.x2 - r.x1, r.y2 - r.y1);
+    viewRects.push({
+      x: r.x1 / TE.scale, y: r.y1 / TE.scale,
+      w: (r.x2 - r.x1) / TE.scale, h: (r.y2 - r.y1) / TE.scale, bg
+    });
+    const pr = teCanvasRectToPdf(r.x1, r.y1, r.x2, r.y2);
+    pr.bg = bg;
+    pdfRects.push(pr);
+  }
+  // 浮動按鈕顯示位置（擺喺第一段反白正上方）
+  const first = merged[0];
+  return {
+    text, viewRects, pdfRects,
+    anchorX: (first.x1 + first.x2) / 2,
+    anchorY: first.y1
+  };
+}
+
+function teShowFloatDel(cap){
+  const btn = $("teFloatDel");
+  if (!cap){ btn.hidden = true; return; }
+  const maxX = Math.max(60, $("teCanvas").width - 60);
+  btn.style.left = Math.max(60, Math.min(maxX, cap.anchorX)) + "px";
+  btn.style.top  = Math.max(36, cap.anchorY) + "px";
+  btn.hidden = false;
+}
+
+function teCommitHighlightDelete(){
+  const cap = teCaptureSelection() || TE.lastSel;
+  if (!cap){
+    setStatus($("teStatus"), "請先用滑鼠喺頁面上反白（highlight）要刪除嘅文字。", "err");
+    return;
+  }
+  TE.redactionsByPage[TE.curPage].push({
+    id: TE.nextRedactId++,
+    kind: "text",
+    text: cap.text,
+    viewRects: cap.viewRects,
+    pdfRects: cap.pdfRects
+  });
+  TE.lastSel = null;
+  $("teFloatDel").hidden = true;
+  try { window.getSelection().removeAllRanges(); } catch(e){}
+  renderTeRedactions();
+  updateTeModeUI();
+  const snip = cap.text.length > 24 ? cap.text.slice(0, 24) + "…" : cap.text;
+  setStatus($("teStatus"), `✅ 已標記刪除：「${snip}」（按「⬇️ 輸出 PDF」即會真正套用）`, "ok");
+}
+
+function renderTeRedactions(){
+  const layer = $("teRedactLayer");
+  layer.innerHTML = "";
+  const clean = $("tePreviewClean").checked;
+  const list = TE.redactionsByPage[TE.curPage] || [];
+
+  for (const rd of list){
+    rd.viewRects.forEach((vr, idx) => {
+      const box = document.createElement("div");
+      box.className = "te-redact-box" + (clean ? " clean" : "");
+      box.style.left = (vr.x * TE.scale) + "px";
+      box.style.top  = (vr.y * TE.scale) + "px";
+      box.style.width  = Math.max(2, vr.w * TE.scale) + "px";
+      box.style.height = Math.max(2, vr.h * TE.scale) + "px";
+      if (clean && vr.bg){
+        box.style.background = `rgb(${vr.bg.r},${vr.bg.g},${vr.bg.b})`;
+      }
+      // 第一個框右上角放「✕」復原掣
+      if (idx === 0){
+        const ub = document.createElement("button");
+        ub.type = "button";
+        ub.className = "te-redact-undo";
+        ub.title = rd.text ? `復原刪除：「${rd.text.slice(0, 30)}」` : "復原呢個擦除框";
+        ub.textContent = "✕";
+        ub.addEventListener("click", e => {
+          e.stopPropagation();
+          const arr = TE.redactionsByPage[TE.curPage];
+          const pos = arr.findIndex(x => x.id === rd.id);
+          if (pos >= 0) arr.splice(pos, 1);
+          renderTeRedactions();
+          updateTeModeUI();
+          setStatus($("teStatus"), "↩️ 已復原該筆刪除。", "ok");
+        });
+        box.appendChild(ub);
+      }
+      layer.appendChild(box);
+    });
+  }
+}
+
+/* 反白事件監聽 */
+$("teTextLayer").addEventListener("mouseup", () => {
+  if (TE.mode !== "select") return;
+  setTimeout(() => {
+    const cap = teCaptureSelection();
+    TE.lastSel = cap;
+    teShowFloatDel(cap);
+  }, 10);
+});
+document.addEventListener("selectionchange", () => {
+  if (TE.mode !== "select" || !TE.pdfjsDoc) return;
+  const cap = teCaptureSelection();
+  if (cap){ TE.lastSel = cap; teShowFloatDel(cap); }
+});
+// mousedown preventDefault 防止點擊掣之前清走反白
+$("teFloatDel").addEventListener("mousedown", e => e.preventDefault());
+$("teFloatDel").addEventListener("click", teCommitHighlightDelete);
+$("teDeleteSel").addEventListener("mousedown", e => e.preventDefault());
+$("teDeleteSel").addEventListener("click", teCommitHighlightDelete);
+
+$("teUndoDel").addEventListener("click", () => {
+  const arr = TE.redactionsByPage[TE.curPage];
+  if (!arr || !arr.length) return;
+  arr.pop();
+  renderTeRedactions();
+  updateTeModeUI();
+  setStatus($("teStatus"), "↩️ 已復原上一筆刪除。", "ok");
+});
+$("teClearPageDel").addEventListener("click", () => {
+  const arr = TE.redactionsByPage[TE.curPage];
+  if (!arr || !arr.length) return;
+  if (!confirm(`確定要清空第 ${TE.curPage + 1} 頁全部 ${arr.length} 筆刪除標記？`)) return;
+  TE.redactionsByPage[TE.curPage] = [];
+  renderTeRedactions();
+  updateTeModeUI();
+  setStatus($("teStatus"), "已清空本頁刪字標記。", "ok");
+});
+$("tePreviewClean").addEventListener("change", renderTeRedactions);
+
+/* 快捷鍵：Delete/Backspace 刪除反白字；Ctrl/Cmd+Z 復原刪字 */
+document.addEventListener("keydown", e => {
+  if (!$("panel-textedit").classList.contains("active") || !TE.pdfjsDoc) return;
+  if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+  if ((e.key === "Delete" || e.key === "Backspace") && TE.mode === "select"){
+    const cap = teCaptureSelection() || TE.lastSel;
+    if (cap){ e.preventDefault(); teCommitHighlightDelete(); }
+  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey){
+    const arr = TE.redactionsByPage[TE.curPage];
+    if (arr && arr.length){
+      e.preventDefault();
+      arr.pop();
+      renderTeRedactions();
+      updateTeModeUI();
+      setStatus($("teStatus"), "↩️ 已復原上一筆刪除。", "ok");
+    }
+  }
+});
+
+/* 框選擦除（掃描件／圖片用） */
+let teBoxDrag = null;
+$("teBoxLayer").addEventListener("pointerdown", e => {
+  if (TE.mode !== "box" || !TE.pdfjsDoc) return;
+  const r = $("teCanvas").getBoundingClientRect();
+  const x = Math.max(0, Math.min(r.width, e.clientX - r.left));
+  const y = Math.max(0, Math.min(r.height, e.clientY - r.top));
+  const draft = document.createElement("div");
+  draft.className = "te-box-draft";
+  draft.style.left = x + "px"; draft.style.top = y + "px";
+  draft.style.width = "0px"; draft.style.height = "0px";
+  $("teBoxLayer").appendChild(draft);
+  teBoxDrag = { startX: x, startY: y, curX: x, curY: y, draft, rect: r };
+  $("teBoxLayer").setPointerCapture && $("teBoxLayer").setPointerCapture(e.pointerId);
+  e.preventDefault();
+});
+$("teBoxLayer").addEventListener("pointermove", e => {
+  if (!teBoxDrag) return;
+  const r = teBoxDrag.rect;
+  const x = Math.max(0, Math.min(r.width, e.clientX - r.left));
+  const y = Math.max(0, Math.min(r.height, e.clientY - r.top));
+  teBoxDrag.curX = x; teBoxDrag.curY = y;
+  const x1 = Math.min(teBoxDrag.startX, x), y1 = Math.min(teBoxDrag.startY, y);
+  const w = Math.abs(x - teBoxDrag.startX), h = Math.abs(y - teBoxDrag.startY);
+  teBoxDrag.draft.style.left = x1 + "px";
+  teBoxDrag.draft.style.top  = y1 + "px";
+  teBoxDrag.draft.style.width  = w + "px";
+  teBoxDrag.draft.style.height = h + "px";
+});
+function teFinishBoxDrag(){
+  if (!teBoxDrag) return;
+  const { startX, startY, curX, curY, draft } = teBoxDrag;
+  draft.remove();
+  teBoxDrag = null;
+  const x1 = Math.min(startX, curX), y1 = Math.min(startY, curY);
+  const x2 = Math.max(startX, curX), y2 = Math.max(startY, curY);
+  if (x2 - x1 < 5 || y2 - y1 < 5) return;
+  const bg = teSampleBg($("teCanvas"), x1, y1, x2 - x1, y2 - y1);
+  const pr = teCanvasRectToPdf(x1, y1, x2, y2);
+  pr.bg = bg;
+  TE.redactionsByPage[TE.curPage].push({
+    id: TE.nextRedactId++,
+    kind: "box",
+    text: "",
+    viewRects: [{ x: x1 / TE.scale, y: y1 / TE.scale, w: (x2 - x1) / TE.scale, h: (y2 - y1) / TE.scale, bg }],
+    pdfRects: [pr]
+  });
+  renderTeRedactions();
+  updateTeModeUI();
+  setStatus($("teStatus"), "✅ 已新增框選擦除區域（按「⬇️ 輸出 PDF」套用）", "ok");
+}
+$("teBoxLayer").addEventListener("pointerup", teFinishBoxDrag);
+$("teBoxLayer").addEventListener("pointercancel", teFinishBoxDrag);
 
 function buildAnnoEl(a){
   const el = document.createElement("div");
@@ -2546,6 +3062,7 @@ function buildAnnoEl(a){
 }
 
 $("teAddText").onclick = () => {
+  if (TE.mode !== "anno") teSetMode("anno");
   const a = { id: TE.nextAnnoId++, x: 30, y: 30, text: "New text", size: 14, color: "#000000", cover: false };
   TE.annosByPage[TE.curPage].push(a);
   selectAnno(a.id);
@@ -2567,7 +3084,7 @@ function selectAnno(id){
   }
 }
 function curAnno(){
-  return TE.annosByPage[TE.curPage].find(a => a.id === TE.selectedId) || null;
+  return (TE.annosByPage[TE.curPage] || []).find(a => a.id === TE.selectedId) || null;
 }
 function syncPropsFromAnno(a){
   $("teContent").value = a.text;
@@ -2584,7 +3101,7 @@ $("teDelText").onclick = () => {
   if (i >= 0) arr.splice(i, 1);
   TE.selectedId = null;
   renderTePage();
-  setStatus($("teStatus"), "已刪除。", "ok");
+  setStatus($("teStatus"), "已刪除文字方塊。", "ok");
 };
 
 $("tePrev").onclick = async () => { if (TE.curPage > 0){ TE.curPage--; TE.selectedId = null; await renderTePage(); } };
@@ -2614,6 +3131,7 @@ function updateAnnoEl(a){
 // 拖曳文字方塊
 let dragInfo = null;
 $("teAnnoLayer").addEventListener("mousedown", e => {
+  if (TE.mode !== "anno") return;
   const el = e.target.closest(".anno");
   if (!el){
     selectAnno(null);
@@ -2639,16 +3157,72 @@ window.addEventListener("mousemove", e => {
 });
 window.addEventListener("mouseup", () => { dragInfo = null; });
 
-// 輸出 PDF：用 pdf-lib 喺每頁印文字
-// 盡量用真正可選擇文字（drawText）；含中文時需聯網載入開源中文字型並子集化；
-// 若字型載唔到，先 fallback 去高解像 PNG 圖片方式。
+// 輸出 PDF：
+// ① 先執行真正底層刪除（S2T.deleteText 改寫 content stream）
+// ② 處理唔到嘅字型／掃描件／框選擦除 → 自動抽底色遮蓋 或 該頁高 DPI 轉圖徹底銷毀
+// ③ 最後喺頂層印上用戶新增嘅文字方塊（支援繁中嵌入）
 $("teExport").onclick = async () => {
   const st = $("teStatus");
+  if (!TE.buffer){ setStatus(st, "請先上載一個 PDF。", "err"); return; }
   setStatus(st, "⏳ 輸出中…", "busy");
   try {
+    const totalRedacts = TE.redactionsByPage.reduce((s, a) => s + a.length, 0);
+    const strategy = $("teDelStrategy").value;
+    let workingBuf = TE.buffer;
+    let fallbackIds = new Set();
+    let trueDelCount = 0;
+    let removedGlyphs = 0;
+    let engineMissing = false;
+
+    // 階段 ①：真正底層刪字
+    if (totalRedacts > 0 && strategy !== "cover-only"){
+      setStatus(st, "⏳ 正在執行底層真刪除…", "busy");
+      const engineOk = await teEnsureDeleteEngine();
+      if (engineOk){
+        const targetsByPage = TE.redactionsByPage.map(arr =>
+          arr.map(rd => ({ id: rd.id, kind: rd.kind, text: rd.text, rects: rd.pdfRects }))
+        );
+        const delRes = await window.S2T.deleteText(TE.buffer.slice(0), {
+          targetsByPage,
+          onProgress: msg => setStatus(st, "⏳ " + msg, "busy")
+        });
+        workingBuf = delRes.bytes.buffer;
+        fallbackIds = new Set(delRes.stats.fallbackIds || []);
+        trueDelCount = (delRes.stats.trueDeletedIds || []).length;
+        removedGlyphs = delRes.stats.removedGlyphs || 0;
+      } else {
+        engineMissing = true;
+        TE.redactionsByPage.forEach(arr => arr.forEach(rd => fallbackIds.add(rd.id)));
+      }
+    } else if (totalRedacts > 0 && strategy === "cover-only"){
+      TE.redactionsByPage.forEach(arr => arr.forEach(rd => fallbackIds.add(rd.id)));
+    }
+
+    // 階段 ②：決定邊啲頁要轉圖銷毀，邊啲頁用自動抽底色遮蓋
+    const rasterPages = new Set();
+    const coverRectsByPage = TE.pages.map(() => []);
+    for (let i = 0; i < TE.pages.length; i++){
+      const arr = TE.redactionsByPage[i] || [];
+      if (!arr.length) continue;
+      const fbList = arr.filter(rd => fallbackIds.has(rd.id));
+      if (strategy === "force-raster"){
+        rasterPages.add(i);
+      } else if (strategy === "smart-raster" && fbList.length > 0){
+        rasterPages.add(i);
+      } else if (fbList.length > 0){
+        for (const rd of fbList){
+          for (const pr of rd.pdfRects) coverRectsByPage[i].push(pr);
+        }
+      }
+    }
+
     const out = await PDFLib.PDFDocument.create();
     const stdFont = await out.embedFont(PDFLib.StandardFonts.Helvetica);
-    const pages = await out.copyPages(TE.pdfLibDoc, TE.pages.map((_, i) => i));
+    const workLibDoc = await loadPdfLib(workingBuf);
+    let workJsDoc = null;
+    if (rasterPages.size > 0){
+      workJsDoc = await pdfjsLib.getDocument({ data: workingBuf.slice(0), ...PDFJS_SAFE }).promise;
+    }
 
     // 是否有含非拉丁字元嘅文字方塊？如果有，嘗試載入中文字型
     const hasAnyCJK = TE.annosByPage.some(arr => arr.some(a => /[^\x00-\x7F]/.test(a.text || "")));
@@ -2657,34 +3231,80 @@ $("teExport").onclick = async () => {
       setStatus(st, "⏳ 載入中文字型（首次需聯網，約數秒）…", "busy");
       try {
         const sup = await ensureCjkSupport();
-        console.log("[CJK] ensureCjkSupport 結果:", { ok: sup.ok, reason: sup.reason, hasFontBytes: !!sup.fontBytes });
         if (sup.ok && window.fontkit && sup.fontBytes){
           out.registerFontkit(window.fontkit);
-          // ⚠️ 重要：唔用子集化（subset:true）。
-          // 原因：fontkit 對 Noto Sans CJK（CFF/OTF outline）嘅子集化有已知 bug，
-          // 可能「靜默成功」但產生損壞字型 → drawText 寫入後文字喺 PDF 消失。
-          // 完整嵌入（約 16MB）保證文字顯示到且可選擇。
-          const fontCopy = sup.fontBytes.slice(0);  // 複製，避免 ArrayBuffer 被 transfer
+          const fontCopy = sup.fontBytes.slice(0);
           cjkFont = await out.embedFont(fontCopy);
-          console.log("[CJK] 字型完整嵌入成功");
-        } else if (!sup.ok){
-          console.warn("[CJK] 字型載入失敗，原因:", sup.reason);
         }
       } catch(e){ console.warn("[CJK] 字型嵌入失敗，將改用圖片方式", e); }
       cjkLoaded = !!cjkFont;
     }
 
     const ANNO_FONT = "Helvetica,Arial,'Noto Sans HK','PingFang HK','Microsoft JhengHei',sans-serif";
-    const DPI = 3;  // 高解像渲染倍數（圖片 fallback 用）
-    for (let i = 0; i < pages.length; i++){
-      const pg = pages[i];
-      out.addPage(pg);
+    const DPI = 3;          // 文字方塊圖片 fallback 倍數
+    const RASTER_DPI = 200; // 轉圖徹底銷毀解像度
+    let coveredCount = 0;
+
+    for (let i = 0; i < TE.pages.length; i++){
+      let pg;
+      if (rasterPages.has(i)){
+        setStatus(st, `⏳ 轉圖徹底銷毀第 ${i + 1} 頁…`, "busy");
+        const jsp = await workJsDoc.getPage(i + 1);
+        const baseVp = jsp.getViewport({ scale: 1 });
+        const sc = RASTER_DPI / 72;
+        const vp = jsp.getViewport({ scale: sc });
+        const cv = document.createElement("canvas");
+        cv.width = Math.max(1, Math.round(vp.width));
+        cv.height = Math.max(1, Math.round(vp.height));
+        const ctx = cv.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, cv.width, cv.height);
+        await jsp.render({ canvasContext: ctx, viewport: vp }).promise;
+
+        // 將該頁需要視覺擦除嘅目標用抽樣背景色蓋淨
+        for (const rd of (TE.redactionsByPage[i] || [])){
+          if (!fallbackIds.has(rd.id) && rd.kind !== "box") continue;
+          for (const vr of rd.viewRects){
+            const bg = vr.bg || { r: 255, g: 255, b: 255 };
+            ctx.fillStyle = `rgb(${bg.r},${bg.g},${bg.b})`;
+            ctx.fillRect(
+              Math.floor(vr.x * sc) - 2,
+              Math.floor(vr.y * sc) - 2,
+              Math.ceil(vr.w * sc) + 4,
+              Math.ceil(vr.h * sc) + 4
+            );
+          }
+        }
+        const imgBytes = await canvasToUint8(cv, "image/png");
+        cv.width = cv.height = 0;
+        const embImg = await out.embedPng(imgBytes);
+        pg = out.addPage([baseVp.width, baseVp.height]);
+        pg.drawImage(embImg, { x: 0, y: 0, width: baseVp.width, height: baseVp.height });
+      } else {
+        const [copied] = await out.copyPages(workLibDoc, [i]);
+        pg = out.addPage(copied);
+        // 自動抽底色遮蓋 fallback 目標
+        if (coverRectsByPage[i].length > 0){
+          for (const r of coverRectsByPage[i]){
+            const bg = r.bg || { r: 255, g: 255, b: 255 };
+            pg.drawRectangle({
+              x: r.x1 - 0.8,
+              y: r.y1 - 0.8,
+              width: Math.max(1, (r.x2 - r.x1) + 1.6),
+              height: Math.max(1, (r.y2 - r.y1) + 1.6),
+              color: PDFLib.rgb(bg.r / 255, bg.g / 255, bg.b / 255)
+            });
+            coveredCount++;
+          }
+        }
+      }
+
+      // 階段 ③：印上用戶新增嘅文字方塊
       const { height } = pg.getSize();
       for (const a of TE.annosByPage[i]){
-        const py = height - a.y - a.size;  // PDF 座標由底起，DOM 由頂起
+        const py = height - a.y - a.size;
         const text = a.text || " ";
         const hasCJK = /[^\x00-\x7F]/.test(text);
-        // 若有中文字型，所有文字（含中文）一律用真正向量文字 → 匯出後可 highlight 選擇
         if (!hasCJK || cjkFont){
           const useFont = hasCJK ? cjkFont : stdFont;
           if (a.cover){
@@ -2698,9 +3318,7 @@ $("teExport").onclick = async () => {
             color: hexToRgb(a.color)
           });
         } else {
-          // 含中文但冇中文字型：以高解像 PNG 嵌入（fallback）
           const cssFont = a.size + "px " + ANNO_FONT;
-          // 先用臨時 context 量度文字尺寸
           const mctx = document.createElement("canvas").getContext("2d");
           mctx.font = cssFont;
           const m = mctx.measureText(text);
@@ -2711,14 +3329,12 @@ $("teExport").onclick = async () => {
           const padX = 1, padY = 1;
           const drawW = textW + padX * 2;
           const drawH = textH + padY * 2;
-          // 高 DPI canvas
           const canvas = document.createElement("canvas");
           canvas.width = Math.ceil(drawW * DPI);
           canvas.height = Math.ceil(drawH * DPI);
           const ctx = canvas.getContext("2d");
           ctx.scale(DPI, DPI);
           if (a.cover){
-            // 白底覆蓋：填白底去遮住原本嘅字
             ctx.fillStyle = "#ffffff";
             ctx.fillRect(0, 0, drawW, drawH);
           }
@@ -2728,20 +3344,27 @@ $("teExport").onclick = async () => {
           ctx.fillText(text, padX, padY + ascent);
           const bytes = await canvasToUint8(canvas, "image/png");
           const img = await out.embedPng(bytes);
-          // 對齊基線至 py（同向量文字一致）
           pg.drawImage(img, { x: a.x - padX, y: py - descent - padY, width: drawW, height: drawH });
         }
       }
     }
+
+    if (workJsDoc){ try { workJsDoc.destroy(); } catch(e){} }
+
     const bytes = await out.save();
-    downloadBlob(new Blob([bytes], { type: "application/pdf" }), "Edited.pdf");
-    if (hasAnyCJK && cjkLoaded){
-      setStatus(st, "✅ 搞掂！已下載 Edited.pdf（中文為可選擇嘅真正文字）", "ok");
-    } else if (hasAnyCJK){
-      setStatus(st, "⚠️ 已下載 Edited.pdf，但中文字型載入失敗，中文以圖片嵌入（請檢查網絡連線後重試）", "ok");
-    } else {
-      setStatus(st, "✅ 搞掂！已下載 Edited.pdf", "ok");
-    }
+    const outName = (TE.fileName ? baseName(TE.fileName) + "_edited.pdf" : "Edited.pdf");
+    downloadBlob(new Blob([bytes], { type: "application/pdf" }), outName);
+
+    // 組合清晰匯出報告
+    const notes = [];
+    if (trueDelCount > 0) notes.push(`底層真刪除 ${trueDelCount} 處（移除 ${removedGlyphs} 個字元）`);
+    if (rasterPages.size > 0) notes.push(`轉圖徹底銷毀 ${rasterPages.size} 頁`);
+    if (coveredCount > 0) notes.push(`自動抽底色遮蓋 ${coveredCount} 處`);
+    if (engineMissing) notes.push("⚠️ 未搵到新版 lib/s2t-core.js，已自動改用後備方式");
+    if (hasAnyCJK && cjkLoaded) notes.push("中文文字方塊為可選擇真正文字");
+    else if (hasAnyCJK) notes.push("中文字型載入失敗，中文方塊以圖片嵌入");
+
+    setStatus(st, `✅ 搞掂！已下載 ${outName}` + (notes.length ? `（${notes.join("；")}）` : ""), "ok");
   } catch (err){
     console.error(err);
     setStatus(st, "❌ 輸出失敗：" + (err.message || err), "err");
